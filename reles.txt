@@ -1,4 +1,3 @@
-
 // Пины подключения
 const int VOLTAGE_1_PIN = A0;      // ZMPT101B для линии 1
 const int VOLTAGE_2_PIN = A1;      // ZMPT101B для линии 2
@@ -7,9 +6,9 @@ const int RELAY_1 = 2;             // Реле линии 1
 const int RELAY_2 = 4;             // Реле линии 2
 
 // Настройки
-const float VOLTAGE_MIN = 1.0;   // Минимальное рабочее напряжение
-const float VOLTAGE_MAX = 250.0;   // Максимальное рабочее напряжение
-const float CALIBRATION = 0.065;   // Калибровочный коэффициент для ZMPT101B
+const float VOLTAGE_MIN = 10.0;   // Минимальное рабочее напряжение
+const float VOLTAGE_MAX = 392.0;   // Максимальное рабочее напряжение
+const float CALIBRATION = 0.752;   // Калибровочный коэффициент для ZMPT101B
 const int SAMPLES = 10;           // Количество выборок для измерения
 
 // Переменные состояния
@@ -24,6 +23,10 @@ bool lastButtonState = HIGH;
 unsigned long lastDebounceTime = 0;
 const unsigned long DEBOUNCE_DELAY = 50;
 
+// Таймеры
+unsigned long manualModeStartTime = 0;
+const unsigned long AUTO_RETURN_MS = 10000; // 10 секунд
+
 // Прототипы функций
 float readVoltage(int pin);
 void checkLines();
@@ -36,43 +39,53 @@ void setup() {
   pinMode(RELAY_2, OUTPUT);
   pinMode(3, INPUT_PULLUP);
   
-  // Изначально все реле выключены
-  digitalWrite(RELAY_1, HIGH);  // HIGH = выключено 
-  digitalWrite(RELAY_2, HIGH);
+  // Изначально все реле выключены (HIGH для активного LOW реле)
+  // При выключенных реле активна ЛИНИЯ 1 через NC контакты
+  digitalWrite(RELAY_1, HIGH);  // HIGH = выключено
+  digitalWrite(RELAY_2, HIGH);  // HIGH = выключено
   
   Serial.begin(9600);
   Serial.println("Система АВР запущена");
   Serial.println("Режим: АВТОМАТИЧЕСКИЙ");
+  Serial.println("Контакты: Оба реле выключены = Линия 1 активна");
+  
+  // Устанавливаем начальное состояние
+  currentSource = LINE1;
+  Serial.println("Начальное состояние: ЛИНИЯ 1");
 }
 
 void loop() {
-  // 1. Обработка кнопки
-  int reading = digitalRead(3);
-  //Serial.println(digitalRead(3));  // Должно быть 1, при нажатии - 0
- // delay(100);
+  // Обработка кнопки
   handleButton();
   
-  // 2. В автоматическом режиме - контроль напряжения
+  // В автоматическом режиме - контроль напряжения
   if (currentMode == AUTO_MODE) {
     checkLines();
   }
   
-  // 3. Отправка статуса
+  // Автоматический выход из ручного режима
+  if (currentMode == MANUAL_MODE && manualModeStartTime > 0) {
+    if (millis() - manualModeStartTime > AUTO_RETURN_MS) {
+      currentMode = AUTO_MODE;
+      manualModeStartTime = 0;
+      Serial.println("Автоматический возврат в АВТО режим");
+    }
+  }
+  
+  // Отправка статуса
   sendStatus();
   
   delay(100); // Основная задержка
 }
 
-// Чтение напряжения с ZMPT101B
 float readVoltage(int pin) {
   float sum = 0;
   
   // Чтение нескольких выборок для точности
   for (int i = 0; i < SAMPLES; i++) {
     int rawValue = analogRead(pin);
-    // Преобразование в напряжение (зависит от калибровки)
     float voltage = (rawValue - 512) * CALIBRATION;
-    sum += abs(voltage);  // Берем модуль для переменного напряжения
+    sum += abs(voltage); 
     delay(1);
   }
   
@@ -91,7 +104,6 @@ void checkLines() {
   bool line1OK = (voltage1 >= VOLTAGE_MIN && voltage1 <= VOLTAGE_MAX);
   bool line2OK = (voltage2 >= VOLTAGE_MIN && voltage2 <= VOLTAGE_MAX);
   
-  // Логирование напряжения
   Serial.print("U1=");
   Serial.print(voltage1);
   Serial.print("V, U2=");
@@ -138,30 +150,39 @@ void checkLines() {
   lastCheck = millis();
 }
 
-// Переключение на указанную линию
+// Переключение на указанную линицу
 void switchToLine(Source line) {
-  // Выключить все реле
-  digitalWrite(RELAY_1, HIGH);
-  digitalWrite(RELAY_2, HIGH);
+  // HIGH = реле выключено
+  // LOW = реле включено
   
-  delay(100); // Задержка между переключениями
-  
-  // Включить нужную линию
   switch (line) {
     case LINE1:
-      digitalWrite(RELAY_1, LOW);
+      // Для линии 1: оба реле ВЫКЛЮЧЕНЫ
+      digitalWrite(RELAY_1, HIGH);  // Выключить реле 1
+      digitalWrite(RELAY_2, HIGH);  // Выключить реле 2
       currentSource = LINE1;
+      Serial.println("Состояние реле: ОБА ВЫКЛЮЧЕНЫ --> Линия 1");
       break;
       
     case LINE2:
-      digitalWrite(RELAY_2, LOW);
+      // Для линии 2: оба реле ВКЛЮЧЕНЫ
+      digitalWrite(RELAY_1, LOW);   // Включить реле 1
+      digitalWrite(RELAY_2, LOW);   // Включить реле 2
       currentSource = LINE2;
+      Serial.println("Состояние реле: ОБА ВКЛЮЧЕНЫ --> Линия 2");
       break;
       
     case NONE:
+      // Аварийное отключение: все реле выключены (линия 1)
+      // Но отмечаем состояние как NONE для логики
+      digitalWrite(RELAY_1, HIGH);
+      digitalWrite(RELAY_2, HIGH);
       currentSource = NONE;
+      Serial.println("Состояние: АВАРИЯ!");
       break;
   }
+  
+  delay(100); // Задержка для стабилизации реле
 }
 
 void handleButton() {
@@ -169,8 +190,6 @@ void handleButton() {
   
   // Простой антидребезг
   static unsigned long lastPressTime = 0;
-  static unsigned long manualModeStartTime = 0;
-  static bool wasInManualMode = false;
   
   // Проверяем нажатие кнопки
   if (reading == LOW) {
@@ -178,14 +197,16 @@ void handleButton() {
     if (millis() - lastPressTime > 300) {
       lastPressTime = millis();
       
-      Serial.println("Кнопка нажата!");
+      Serial.println("Включён ручной режим!");
       
       // Если были в авторежиме - переходим в ручной
       if (currentMode == AUTO_MODE) {
         currentMode = MANUAL_MODE;
-        manualModeStartTime = millis(); // Запоминаем время входа в ручной режим
-        wasInManualMode = true;
+        manualModeStartTime = millis();
         Serial.println("Режим: РУЧНОЙ");
+      } else {
+        // Сброс таймера при каждом нажатии в ручном режиме
+        manualModeStartTime = millis();
       }
       
       // В любом случае переключаем электроввод
@@ -196,21 +217,14 @@ void handleButton() {
         switchToLine(LINE1);
         Serial.println("Переключено на линию 1");
       } else {
-        // Если ни одна линия не активна
+        // Если состояние NONE, включаем линию 1
         switchToLine(LINE1);
         Serial.println("Включена линия 1");
       }
     }
   }
-  
-  // Автоматический возврат в авторежим через 10 секунд
-  if (currentMode == MANUAL_MODE) {
-    if (millis() - manualModeStartTime > 10000) { // 10 секунд = 10000 мс
-      currentMode = AUTO_MODE;
-      Serial.println("Автоматический возврат в АВТО режим");
-    }
-  }
 }
+
 // Отправка статуса
 void sendStatus() {
   static unsigned long lastStatusTime = 0;
@@ -226,6 +240,21 @@ void sendStatus() {
     case LINE1: status += "LINE1"; break;
     case LINE2: status += "LINE2"; break;
     case NONE: status += "NONE"; break;
+  }
+  
+  // Добавляем состояние реле
+  status += ",RELAY1=";
+  status += (digitalRead(RELAY_1) == LOW) ? "ON" : "OFF";
+  status += ",RELAY2=";
+  status += (digitalRead(RELAY_2) == LOW) ? "ON" : "OFF";
+  
+  // Добавляем таймер ручного режима
+  if (currentMode == MANUAL_MODE && manualModeStartTime > 0) {
+    unsigned long timeLeft = AUTO_RETURN_MS - (millis() - manualModeStartTime);
+    if (timeLeft > AUTO_RETURN_MS) timeLeft = 0;
+    status += ",RETURN_IN=";
+    status += (timeLeft / 1000);
+    status += "s";
   }
   
   status += ",TIME=";

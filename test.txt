@@ -1,0 +1,45 @@
+// ==================== БУФЕР ЛОГИРОВАНИЯ SD ====================
+#define LOG_BUFFER_SIZE 512
+char logBuffer[LOG_BUFFER_SIZE];
+unsigned int logBufferLen = 0;
+unsigned long lastLogFlush = 0;
+const unsigned long LOG_FLUSH_INTERVAL = 5000; // раз в 5 секунд
+// ==================== ЛОГИРОВАНИЕ SD ====================
+void writeLog(const char* msg) {
+  String timestamp = getTimestamp();
+  int needed = timestamp.length() + 1 + strlen(msg) + 1;
+  if (logBufferLen + needed >= LOG_BUFFER_SIZE) {
+    flushLogBuffer();
+  }
+  logBufferLen += snprintf(logBuffer + logBufferLen, LOG_BUFFER_SIZE - logBufferLen,
+                           "%s,%s\n", timestamp.c_str(), msg);
+  Serial.print(timestamp);
+  Serial.print(",");
+  Serial.println(msg);
+}
+
+void writeLog(String msg) { writeLog(msg.c_str()); }
+
+void flushLogBuffer() {
+  if (logBufferLen == 0) return;
+  File f = SD.open("log.csv", FILE_WRITE);
+  if (f) {
+    f.write((uint8_t*)logBuffer, logBufferLen);
+    f.close();
+    logBufferLen = 0;
+  } else {
+    Serial.println(F("SD write error, log lost"));
+    logBufferLen = 0;
+  }
+}
+
+String getTimestamp() {
+  unsigned long ms = millis();
+  unsigned long sec = ms / 1000;
+  unsigned long min = sec / 60;
+  unsigned long hrs = min / 60;
+  unsigned long days = hrs / 24;
+  char buf[30];
+  sprintf(buf, "%lud %02lu:%02lu:%02lu", days, hrs % 24, min % 60, sec % 60);
+  return String(buf);
+}

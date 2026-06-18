@@ -1,0 +1,534 @@
+#include <SPI.h>
+#include <Ethernet.h>
+#include <SD.h>
+
+// ==================== БУФЕР ЛОГИРОВАНИЯ SD ====================
+#define LOG_BUFFER_SIZE 512
+char logBuffer[LOG_BUFFER_SIZE];
+unsigned int logBufferLen = 0;
+unsigned long lastLogFlush = 0;
+const unsigned long LOG_FLUSH_INTERVAL = 5000;
+
+// ==================== ПИНЫ ====================
+const int VOLTAGE_1_PIN = A0;
+const int VOLTAGE_2_PIN = A1;
+const int BUTTON_PIN = 3;
+const int RELAY_1 = 2;   // общее включение нагрузки
+const int RELAY_2 = 5;   // выбор источника (0 – линия1, 1 – линия2)
+const int SD_CS_PIN = 4;
+const int ETH_CS_PIN = 10;
+
+// ==================== НАСТРОЙКИ ====================
+const float VOLTAGE_MIN = 33.0;
+const float VOLTAGE_MAX = 392.0;
+const float CALIBRATION = 0.752;
+
+// Время возврата в автоматический режим (в миллисекундах) – 15 секунд
+const unsigned long AUTO_RETURN_DELAY = 15000;
+
+enum Mode { AUTO_MODE, MANUAL_MODE };
+Mode currentMode = AUTO_MODE;
+
+enum Source { LINE1, LINE2, NONE };
+Source currentSource = NONE;
+
+float lastVoltage1 = 0;
+float lastVoltage2 = 0;
+
+bool line1OK = false;
+bool line2OK = false;
+
+byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
+IPAddress fallbackIP(192, 168, 1, 200);
+
+EthernetServer server(80);
+
+// ==================== ДОПОЛНИТЕЛЬНЫЕ ПЕРЕМЕННЫЕ ДЛЯ ТАЙМЕРА ====================
+bool returnToAutoScheduled = false;   // true – ожидаем возврата в AUTO
+unsigned long lastManualButtonTime = 0; // время последнего нажатия кнопки в ручном режиме
+
+// ==================== ФУНКЦИЯ УПРАВЛЕНИЯ РЕЛЕ (ИНВЕРТИРОВАННАЯ) ====================
+void setRelay(int pin, bool on) {
+  digitalWrite(pin, on ? LOW : HIGH);
+}
+
+// ==================== ПРОТОТИПЫ ====================
+float readVoltage(int pin);
+void checkLines();
+void switchToLine(Source line);
+void handleButton();
+void writeLog(const char* msg);
+void writeLog(String msg);
+void flushLogBuffer();
+String getTimestamp();
+
+void handleWebClient();
+void sendHtmlPage(EthernetClient &client);
+void sendJsonStatus(EthernetClient &client);
+void sendRedirect(EthernetClient &client);
+void sendLogFile(EthernetClient &client);
+
+// ==================== SETUP ====================
+void setup() {
+
+  pinMode(RELAY_1, OUTPUT);
+  pinMode(RELAY_2, OUTPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  // Начальное состояние: линия 1 активна (RELAY_1 вкл, RELAY_2 выкл)
+  setRelay(RELAY_1, true);
+  setRelay(RELAY_2, false);
+  currentSource = LINE1;
+
+  Serial.begin(9600);
+  Serial.println(F("Система АВР запущена"));
+
+  pinMode(SD_CS_PIN, OUTPUT);
+  pinMode(ETH_CS_PIN, OUTPUT);
+  digitalWrite(SD_CS_PIN, HIGH);
+  digitalWrite(ETH_CS_PIN, HIGH);
+
+  Ethernet.begin(mac, fallbackIP);
+  Serial.print(F("IP адрес: "));
+  Serial.println(Ethernet.localIP());
+  server.begin();
+
+  delay(100);
+  digitalWrite(ETH_CS_PIN, HIGH);
+
+  lastLogFlush = millis();
+  logBufferLen = 0;
+
+  if (!SD.begin(SD_CS_PIN)) {
+    Serial.println(F("Ошибка SD карты"));
+  } else {
+    Serial.println(F("SD карта OK"));
+    writeLog("Система запущена");
+  }
+  digitalWrite(SD_CS_PIN, HIGH);
+
+  Serial.println(F("Начальное состояние LINE1"));
+  writeLog("Начальное состояние LINE1");
+}
+
+// ==================== LOOP ====================
+void loop() {
+
+  handleButton();
+
+  if (currentMode == AUTO_MODE) {
+    checkLines();
+  } else {
+    // В ручном режиме проверяем таймер возврата
+    if (returnToAutoScheduled) {
+      if (millis() - lastManualButtonTime >= AUTO_RETURN_DELAY) {
+        currentMode = AUTO_MODE;
+        returnToAutoScheduled = false;
+        Serial.println(F("Возврат в автоматический режим по таймеру"));
+        writeLog("Возврат в автоматический режим по таймеру");
+        // Принудительно не переключаем линию – checkLines() сделает это при необходимости
+      }
+    }
+  }
+
+  handleWebClient();
+
+  if (millis() - lastLogFlush > LOG_FLUSH_INTERVAL) {
+    flushLogBuffer();
+    lastLogFlush = millis();
+  }
+
+  static unsigned long lastDebug = 0;
+  if (millis() - lastDebug > 30000) {
+    Serial.print("U1=");
+    Serial.print(lastVoltage1);
+    Serial.print(" U2=");
+    Serial.println(lastVoltage2);
+    lastDebug = millis();
+  }
+}
+
+// ==================== ИЗМЕРЕНИЕ НАПРЯЖЕНИЯ ====================
+float readVoltage(int pin) {
+  const int N = 11;
+  float values[N];
+  for (int i = 0; i < N; i++) {
+    int raw = analogRead(pin);
+    values[i] = abs((raw - 512) * CALIBRATION);
+    delay(2);
+  }
+  for (int i = 0; i < N - 1; i++) {
+    for (int j = i + 1; j < N; j++) {
+      if (values[i] > values[j]) {
+        float t = values[i];
+        values[i] = values[j];
+        values[j] = t;
+      }
+    }
+  }
+  return values[N / 2];
+}
+
+// ==================== АВТОМАТИКА ====================
+void checkLines() {
+  static unsigned long lastCheck = 0;
+  if (millis() - lastCheck < 5000) return;
+
+  lastVoltage1 = readVoltage(VOLTAGE_1_PIN);
+  lastVoltage2 = readVoltage(VOLTAGE_2_PIN);
+
+  bool prev1 = line1OK;
+  bool prev2 = line2OK;
+  line1OK = (lastVoltage1 >= VOLTAGE_MIN && lastVoltage1 <= VOLTAGE_MAX);
+  line2OK = (lastVoltage2 >= VOLTAGE_MIN && lastVoltage2 <= VOLTAGE_MAX);
+
+  if (prev1 != line1OK) {
+    char buf[60];
+    char v_str[10];
+    dtostrf(lastVoltage1, 5, 1, v_str);
+    snprintf(buf, sizeof(buf), "Линия1 %s (%s В)", line1OK ? "НОРМА" : "АВАРИЯ", v_str);
+    Serial.println(buf);
+    writeLog(buf);
+  }
+  if (prev2 != line2OK) {
+    char buf[60];
+    char v_str[10];
+    dtostrf(lastVoltage2, 5, 1, v_str);
+    snprintf(buf, sizeof(buf), "Линия2 %s (%s В)", line2OK ? "НОРМА" : "АВАРИЯ", v_str);
+    Serial.println(buf);
+    writeLog(buf);
+  }
+
+  switch (currentSource) {
+    case LINE1:
+      if (!line1OK && line2OK) {
+        switchToLine(LINE2);
+        Serial.println(F("Переключение на LINE2"));
+        writeLog("Переключение на LINE2");
+      } else if (!line1OK && !line2OK) {
+        switchToLine(NONE);
+        Serial.println(F("Нет активной линии"));
+        writeLog("Нет активной линии");
+      }
+      break;
+    case LINE2:
+      if (!line2OK && line1OK) {
+        switchToLine(LINE1);
+        Serial.println(F("Переключение на LINE1"));
+        writeLog("Переключение на LINE1");
+      } else if (!line2OK && !line1OK) {
+        switchToLine(NONE);
+        Serial.println(F("Нет активной линии"));
+        writeLog("Нет активной линии");
+      }
+      break;
+    case NONE:
+      if (line1OK) {
+        switchToLine(LINE1);
+        Serial.println(F("Активирована LINE1"));
+        writeLog("Активирована LINE1");
+      } else if (line2OK) {
+        switchToLine(LINE2);
+        Serial.println(F("Активирована LINE2"));
+        writeLog("Активирована LINE2");
+      }
+      break;
+  }
+  lastCheck = millis();
+}
+
+// ==================== ПЕРЕКЛЮЧЕНИЕ ЛИНИЙ (ИНВЕРТИРОВАННОЕ УПРАВЛЕНИЕ) ====================
+void switchToLine(Source line) {
+  if (currentSource == line) {
+    return;
+  }
+
+  // Шаг 1: выключаем нагрузку (RELAY_1 = OFF)
+  setRelay(RELAY_1, false);
+  delay(10);
+
+  // Шаг 2: выбираем источник (управляем RELAY_2)
+  switch (line) {
+    case LINE1:
+      setRelay(RELAY_2, false);   // линия 1 – реле выключено (HIGH)
+      currentSource = LINE1;
+      writeLog("LINE1 активна");
+      break;
+    case LINE2:
+      setRelay(RELAY_2, true);    // линия 2 – реле включено (LOW)
+      currentSource = LINE2;
+      writeLog("LINE2 активна");
+      break;
+    case NONE:
+      setRelay(RELAY_2, false);
+      currentSource = NONE;
+      writeLog("Нет активной линии");
+      return;
+  }
+
+  delay(50);
+
+  // Шаг 3: включаем нагрузку
+  setRelay(RELAY_1, true);
+  delay(10);
+
+  // Отладочный вывод
+ /* Serial.print("RELAY_1 = ");
+  Serial.print(digitalRead(RELAY_1));
+  Serial.print(" (LOW=вкл), RELAY_2 = ");
+  Serial.println(digitalRead(RELAY_2));*/
+}
+
+// ==================== ФИЗИЧЕСКАЯ КНОПКА (С ТАЙМЕРОМ ВОЗВРАТА) ====================
+void handleButton() {
+  static unsigned long lastDebounceTime = 0;
+  static bool lastButtonState = HIGH;
+  static bool buttonProcessed = false;
+
+  bool currentReading = digitalRead(BUTTON_PIN);
+  if (currentReading != lastButtonState) {
+    lastDebounceTime = millis();
+    lastButtonState = currentReading;
+    buttonProcessed = false;
+  }
+
+  if ((millis() - lastDebounceTime) > 200 && currentReading == LOW && !buttonProcessed) {
+    buttonProcessed = true;
+    Serial.println(F("Нажата физическая кнопка"));
+    writeLog("Нажата физическая кнопка");
+
+    // Если был автоматический режим – переключаем в ручной и запускаем таймер
+    if (currentMode == AUTO_MODE) {
+      currentMode = MANUAL_MODE;
+      returnToAutoScheduled = true;
+      lastManualButtonTime = millis();
+      Serial.println(F("Ручной режим (активирован кнопкой)"));
+      writeLog("Ручной режим (активирован кнопкой)");
+    } else {
+      // Если уже ручной – сбрасываем таймер (обновляем время)
+      returnToAutoScheduled = true;
+      lastManualButtonTime = millis();
+      Serial.println(F("Таймер возврата сброшен"));
+      writeLog("Таймер возврата сброшен");
+    }
+
+    // Переключение линии
+    if (currentSource == LINE1) {
+      switchToLine(LINE2);
+      writeLog("Физическое переключение LINE2");
+    } else if (currentSource == LINE2) {
+      switchToLine(LINE1);
+      writeLog("Физическое переключение LINE1");
+    } else {
+      switchToLine(LINE1);
+      writeLog("LINE1 активирована");
+    }
+  }
+}
+
+// ==================== ЛОГИРОВАНИЕ ====================
+void writeLog(const char* msg) {
+  String timestamp = getTimestamp();
+  int needed = timestamp.length() + 1 + strlen(msg) + 1;
+  if (logBufferLen + needed >= LOG_BUFFER_SIZE) {
+    flushLogBuffer();
+  }
+  logBufferLen += snprintf(
+    logBuffer + logBufferLen,
+    LOG_BUFFER_SIZE - logBufferLen,
+    "%s,%s\n",
+    timestamp.c_str(),
+    msg
+  );
+  Serial.print(timestamp);
+  Serial.print(",");
+  Serial.println(msg);
+}
+
+void writeLog(String msg) {
+  writeLog(msg.c_str());
+}
+
+void flushLogBuffer() {
+  if (logBufferLen == 0) return;
+  File f = SD.open("log.csv", FILE_WRITE);
+  if (f) {
+    f.write((uint8_t*)logBuffer, logBufferLen);
+    f.close();
+    logBufferLen = 0;
+  }
+}
+
+String getTimestamp() {
+  unsigned long ms = millis();
+  unsigned long sec = ms / 1000;
+  unsigned long min = sec / 60;
+  unsigned long hrs = min / 60;
+  unsigned long days = hrs / 24;
+  char buf[30];
+  sprintf(buf, "%lud %02lu:%02lu:%02lu", days, hrs % 24, min % 60, sec % 60);
+  return String(buf);
+}
+
+// ==================== WEB ====================
+void handleWebClient() {
+  EthernetClient client = server.available();
+  if (!client) return;
+
+  unsigned long timeout = millis() + 200;
+  String request = "";
+  bool blank = true;
+  while (client.connected() && client.available() && millis() < timeout) {
+    char c = client.read();
+    request += c;
+    if (c == '\n' && blank) break;
+    if (c == '\n') blank = true;
+    else if (c != '\r') blank = false;
+  }
+  if (request.length() > 500) {
+    client.stop();
+    return;
+  }
+
+  if (request.startsWith("GET /status")) {
+    sendJsonStatus(client);
+  } else if (request.indexOf("GET /control?line=1") >= 0) {
+    if (currentMode == MANUAL_MODE) {
+      switchToLine(LINE1);
+      writeLog("WEB переключение LINE1");
+    }
+    sendRedirect(client);
+  } else if (request.indexOf("GET /control?line=2") >= 0) {
+    if (currentMode == MANUAL_MODE) {
+      switchToLine(LINE2);
+      writeLog("WEB переключение LINE2");
+    }
+    sendRedirect(client);
+  } else if (request.indexOf("GET /control?mode=auto") >= 0) {
+    currentMode = AUTO_MODE;
+    returnToAutoScheduled = false;          // отключаем таймер возврата
+    Serial.println(F("WEB AUTO режим"));
+    writeLog("WEB AUTO режим");
+    sendRedirect(client);
+  } else if (request.indexOf("GET /control?mode=manual") >= 0) {
+    currentMode = MANUAL_MODE;
+    // НЕ запускаем таймер возврата – только физическая кнопка
+    // returnToAutoScheduled НЕ меняем
+    Serial.println(F("WEB MANUAL режим"));
+    writeLog("WEB MANUAL режим");
+    sendRedirect(client);
+  } else if (request.indexOf("GET /log") >= 0) {
+    sendLogFile(client);
+  } else {
+    sendHtmlPage(client);
+  }
+  client.stop();
+}
+
+// ==================== HTML (сокращён) ====================
+void sendHtmlPage(EthernetClient &client) {
+  client.println(F("HTTP/1.1 200 OK"));
+  client.println(F("Content-Type: text/html; charset=utf-8"));
+  client.println(F("Cache-Control: no-cache"));
+  client.println(F("Connection: close"));
+  client.println();
+  client.print(F(
+  "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+  "<title>Контроллер АВР</title>"
+  "<style>"
+  "body{font-family:Arial;background:#f0f0f0;margin:20px;}"
+  ".card{max-width:800px;margin:auto;background:#fff;padding:20px;border-radius:10px;}"
+  "button{padding:12px 20px;margin:5px;border:0;border-radius:5px;color:white;font-size:16px;cursor:pointer;}"
+  ".blue{background:#007bff;}.green{background:#28a745;}.red{background:#dc3545;}.gray{background:#999;cursor:not-allowed;}"
+  "table{width:100%;border-collapse:collapse;}td,th{padding:8px;border-bottom:1px solid #ddd;text-align:left;}"
+  "</style>"
+  "<script>"
+  "function update(){fetch('/status').then(r=>r.json()).then(d=>{"
+  "document.getElementById('mode').innerText=d.mode;"
+  "document.getElementById('src').innerText=d.source;"
+  "document.getElementById('u1').innerText=d.v1+' В';"
+  "document.getElementById('u2').innerText=d.v2+' В';"
+  "document.getElementById('l1').innerText=d.line1?'ВКЛ':'ВЫКЛ';"
+  "document.getElementById('l2').innerText=d.line2?'ВКЛ':'ВЫКЛ';"
+  "let manual=(d.mode=='MANUAL');"
+  "document.getElementById('btn1').disabled=!manual;"
+  "document.getElementById('btn2').disabled=!manual;"
+  "if(manual){document.getElementById('btn1').className='blue';document.getElementById('btn2').className='blue';}"
+  "else{document.getElementById('btn1').className='gray';document.getElementById('btn2').className='gray';}"
+  "});}"
+  "setInterval(update,2000);window.onload=update;"
+  "</script>"
+  "</head><body>"
+  "<div class='card'>"
+  "<h2>Контроллер АВР</h2>"
+  "<h3>Состояние</h3><table>"
+  "<tr><th>Режим</th><td id='mode'>-</td></tr>"
+  "<tr><th>Активная линия</th><td id='src'>-</td></tr>"
+  "</table>"
+  "<h3>Напряжение</h3><table>"
+  "<tr><th>Линия 1</th><td id='u1'>-</td><td id='l1'>-</td></tr>"
+  "<tr><th>Линия 2</th><td id='u2'>-</td><td id='l2'>-</td></tr>"
+  "</table><hr>"
+  "<button id='btn1' class='gray' onclick=\"location.href='/control?line=1'\">ЛИНИЯ 1</button>"
+  "<button id='btn2' class='gray' onclick=\"location.href='/control?line=2'\">ЛИНИЯ 2</button>"
+  "<button class='red' onclick=\"location.href='/control?mode=manual'\">РУЧНОЙ РЕЖИМ</button>"
+  "<button class='green' onclick=\"location.href='/control?mode=auto'\">АВТО РЕЖИМ</button><hr>"
+  "<a href='/log'>Скачать лог CSV</a>"
+  "</div></body></html>"
+  ));
+}
+
+// ==================== JSON ====================
+void sendJsonStatus(EthernetClient &client) {
+  client.println(F("HTTP/1.1 200 OK"));
+  client.println(F("Content-Type: application/json"));
+  client.println(F("Cache-Control: no-cache"));
+  client.println(F("Connection: close"));
+  client.println();
+
+  client.print(F("{\"mode\":\""));
+  client.print(currentMode == AUTO_MODE ? "AUTO" : "MANUAL");
+  client.print(F("\",\"source\":\""));
+  if (currentSource == LINE1) client.print("LINE1");
+  else if (currentSource == LINE2) client.print("LINE2");
+  else client.print("NONE");
+  client.print(F("\",\"v1\":"));
+  client.print(lastVoltage1);
+  client.print(F(",\"v2\":"));
+  client.print(lastVoltage2);
+  client.print(F(",\"line1\":"));
+  client.print(line1OK ? "true" : "false");
+  client.print(F(",\"line2\":"));
+  client.print(line2OK ? "true" : "false");
+  client.println(F("}"));
+}
+
+// ==================== REDIRECT ====================
+void sendRedirect(EthernetClient &client) {
+  client.println(F("HTTP/1.1 302 Found"));
+  client.println(F("Location: /"));
+  client.println(F("Cache-Control: no-cache"));
+  client.println(F("Connection: close"));
+  client.println();
+}
+
+// ==================== ЛОГ ФАЙЛ ====================
+void sendLogFile(EthernetClient &client) {
+  File f = SD.open("log.csv");
+  if (!f) {
+    client.println(F("HTTP/1.1 404 Not Found"));
+    client.println(F("Content-Type: text/plain"));
+    client.println(F("Connection: close"));
+    client.println();
+    client.println(F("Файл лога не найден"));
+    return;
+  }
+  client.println(F("HTTP/1.1 200 OK"));
+  client.println(F("Content-Type: text/csv"));
+  client.println(F("Connection: close"));
+  client.println();
+  while (f.available()) {
+    client.write(f.read());
+  }
+  f.close();
+}
